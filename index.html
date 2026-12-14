@@ -142,6 +142,37 @@
     insert into public.gx_stats (key, value) values ('visits', 0)
       on conflict (key) do nothing;
 
+  STEP 7 — (Optional) Admin BAN system: the Admin Panel's 🚫 BANS
+    section reads/writes a tiny shared table, gx_bans (same pattern as
+    gx_stats in STEP 6). Run this SQL once so bans apply on EVERY
+    device; until then, bans still apply on the device where the admin
+    sets them, because the game also keeps an on-device copy of the
+    list and enforces the union of both.
+
+    create table if not exists public.gx_bans (
+      username text primary key,
+      created_at timestamptz not null default now()
+    );
+    alter table public.gx_bans enable row level security;
+    create policy "gx_bans read all" on public.gx_bans
+      for select using (true);
+    create policy "gx_bans insert all" on public.gx_bans
+      for insert with check (true);
+    create policy "gx_bans delete all" on public.gx_bans
+      for delete using (true);
+    -- REQUIRED, same warning as gx_stats: RLS policies alone are not
+    -- enough — without these table privileges every read/write fails
+    -- with "42501 permission denied":
+    grant select, insert, delete on public.gx_bans to anon, authenticated;
+
+    How it works: the game fetches the banned usernames on load and
+    refreshes them at every game start. If the current player's name
+    is on the list (matched case-insensitively), a "🚫 Has sido
+    baneado" screen blocks ALL play modes (solo, duo, local PvP and
+    online host/guest). The owner bypasses the block by unlocking the
+    Admin Panel with the secret code — the banned screen has its own
+    👑 Admin button for exactly that.
+
   GX 3.0: daily-rewards calendar + streak (saved per profile and in the
   cloud inside the claimed.__gx3 blob, no new DB columns), weekly featured
   skin (-40%, rotates weekly), PvP 1v1 deathmatch online (room code,
@@ -208,8 +239,11 @@
   skip wave, kill/spawn bots, summon boss) plus a GAME STATS section
   visible only after unlocking: total registered players, total visits
   (STEP 6 counter), total games played, ratings count + average, and
-  tournament wins. Runs played with any cheat on are Admin runs: they
-  never save records, coins or the leaderboard.
+  tournament wins. A 🚫 BANS section (STEP 7 table) lists every known
+  player with BAN/UNBAN buttons and can also ban any username typed
+  in; banned players get a blocked screen at game start, and the
+  owner bypasses it by unlocking Admin. Runs played with any cheat on
+  are Admin runs: they never save records, coins or the leaderboard.
 ════════════════════════════════════════════════════════════════════════════
 -->
 <link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin />
@@ -750,6 +784,18 @@
       .admin-stats-grid{display:grid;grid-template-columns:1fr 1fr;gap:8px}
       .admin-stats-line{margin:10px 0 0;font-size:15px;font-weight:900;color:var(--gold);text-align:center}
       .admin-stats-note{font-size:12px;font-weight:600;color:var(--muted);line-height:1.5;margin:8px 0 0;text-align:start}
+      /* ---------- Admin bans + banned screen ---------- */
+      #bannedScreen{z-index:70;background:#0b0618}
+      .ban-row{display:flex;align-items:center;gap:8px;border:1px solid var(--border);background:rgba(26,16,48,.95);border-radius:10px;padding:8px 12px;font-size:14px;font-weight:800;margin-top:6px;text-align:start;width:100%}
+      .ban-row.is-banned{border-color:#ef4444;background:rgba(69,10,10,.45)}
+      .ban-row .b-name{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+      .ban-row .b-tag{flex:none;font-size:11px;font-weight:900;color:#fca5a5;letter-spacing:.08em}
+      .ban-act{flex:none;border:2px solid #ef4444;background:rgba(69,10,10,.6);color:#fca5a5;border-radius:8px;padding:7px 12px;font-size:13px;font-weight:900}
+      .ban-act.unban{border-color:#22c55e;background:rgba(5,46,22,.6);color:#86efac}
+      .ban-act:active{transform:scale(.95)}
+      .ban-input-row{display:flex;gap:8px;width:100%}
+      .ban-input-row .online-input{flex:1;min-width:0}
+      .ban-input-row .admin-act{flex:none;width:auto}
       /* ---------- GX 3.0: daily / maps / PvP / graphics ---------- */
       .v3-badge{display:inline-block;background:linear-gradient(90deg,#f5c518,#ec4899,#22d3ee);color:#0b0618;font-size:12px;font-weight:900;letter-spacing:.12em;border-radius:999px;padding:5px 14px;margin-top:8px}
       .daily-grid{display:grid;grid-template-columns:repeat(7,1fr);gap:6px;width:100%;max-width:26rem;margin-top:14px}
@@ -1307,6 +1353,14 @@ create policy "profiles update own" on public.profiles for update using (auth.ui
             <p class="admin-stats-line" id="adminTourStatus" style="margin-top:0"></p>
             <div id="adminTourList" style="width:100%"></div>
             <button type="button" class="admin-act" id="adminTourRefreshBtn" style="width:100%;margin-top:10px"></button>
+            <p class="admin-section" id="adminBanSectionLabel"></p>
+            <div class="ban-input-row">
+              <input class="online-input" id="banNameInput" maxlength="16" autocomplete="off" autocapitalize="off" />
+              <button type="button" class="admin-act" id="banByNameBtn"></button>
+            </div>
+            <p class="online-error" id="banError" hidden style="white-space:pre-wrap;text-align:start;width:100%"></p>
+            <div id="adminBanList" style="width:100%"></div>
+            <button type="button" class="admin-act" id="adminBanRefreshBtn" style="width:100%;margin-top:10px"></button>
             <p class="admin-note" id="adminNote"></p>
             <p class="admin-section" id="adminCheatsLabel"></p>
             <button type="button" class="admin-toggle" id="adminGodBtn"><span id="adminGodLabel"></span><span class="admin-state" id="adminGodState">OFF</span></button>
@@ -1329,6 +1383,20 @@ create policy "profiles update own" on public.profiles for update using (auth.ui
               <button type="button" class="btn-dim-outline clip" id="adminLockBtn"><span id="adminLockLabel"></span></button>
               <button type="button" class="btn-primary clip" id="adminCloseBtn"><span id="adminCloseLabel"></span></button>
             </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Banned screen: replaces every game mode when the current
+           username is on the admin ban list (see the BAN system). -->
+      <div class="overlay" id="bannedScreen" hidden>
+        <div class="overlay-inner" dir="ltr" style="max-width:26rem">
+          <h2 class="pause-title" id="bannedTitle"></h2>
+          <p class="goal" id="bannedMsg" style="margin-top:8px"></p>
+          <p class="admin-stats-line" id="bannedNameLine"></p>
+          <div class="btn-col" style="margin-top:16px;width:100%;max-width:24rem">
+            <button type="button" class="btn-admin clip" id="bannedAdminBtn"><span>👑 <span id="bannedAdminLabel"></span></span></button>
+            <button type="button" class="btn-dim-outline clip" id="bannedOtherBtn"><span id="bannedOtherLabel"></span></button>
           </div>
         </div>
       </div>
@@ -5624,7 +5692,18 @@ create policy "profiles update own" on public.profiles for update using (auth.ui
       adminTourLive: "🔴 LIVE NOW (Sat 10:00–22:00)",
       adminTourWinner: "Winner",
       adminTourLeader: "Provisional leader",
-      adminTourEmpty: "No tournament wins yet this Saturday. Wins appear here as soon as a player wins a PvP match during the tournament."
+      adminTourEmpty: "No tournament wins yet this Saturday. Wins appear here as soon as a player wins a PvP match during the tournament.",
+      adminBanSection: "🚫 BANS",
+      banByName: "🚫 Ban",
+      banBtn: "🚫 BAN",
+      unbanBtn: "✅ UNBAN",
+      bannedTag: "BANNED",
+      banNamePlaceholder: "Username to ban",
+      banRefresh: "↻ Refresh players",
+      banEmpty: "No players found yet. Names appear here from registered accounts and from this device.",
+      bannedTitle: "🚫 You have been banned",
+      bannedMsg: "This player name is banned from GX Shooter and can't play. If you think it's a mistake, ask the game's creator (Ilay).",
+      bannedOther: "Use another name"
     },
     es: {
       play: "Jugar",
@@ -5772,7 +5851,18 @@ create policy "profiles update own" on public.profiles for update using (auth.ui
       adminTourLive: "🔴 EN VIVO AHORA (sáb 10:00–22:00)",
       adminTourWinner: "Ganador",
       adminTourLeader: "Líder provisional",
-      adminTourEmpty: "Aún no hay victorias de torneo este sábado. Aparecerán aquí en cuanto un jugador gane un PvP durante el torneo."
+      adminTourEmpty: "Aún no hay victorias de torneo este sábado. Aparecerán aquí en cuanto un jugador gane un PvP durante el torneo.",
+      adminBanSection: "🚫 BANEOS",
+      banByName: "🚫 Banear",
+      banBtn: "🚫 BANEAR",
+      unbanBtn: "✅ DESBANEAR",
+      bannedTag: "BANEADO",
+      banNamePlaceholder: "Nombre a banear",
+      banRefresh: "↻ Actualizar jugadores",
+      banEmpty: "Aún no se encontraron jugadores. Los nombres aparecen aquí desde las cuentas registradas y desde este dispositivo.",
+      bannedTitle: "🚫 Has sido baneado",
+      bannedMsg: "Este nombre de jugador está baneado de GX Shooter y no puede jugar. Si crees que es un error, habla con el creador del juego (Ilay).",
+      bannedOther: "Usar otro nombre"
     }
   };
 
@@ -5967,6 +6057,7 @@ create policy "profiles update own" on public.profiles for update using (auth.ui
     try { applySkin(); } catch (e) {}
     if (typeof updateProgUI === "function") updateProgUI();
     renderRecords();
+    try { maybeShowBanned(); } catch (e) {}
     return true;
   }
 
@@ -6194,6 +6285,7 @@ create policy "profiles update own" on public.profiles for update using (auth.ui
       // merged record goes up so both sides hold the best of each.
       cloudReady = true;
       cloudSaveNow();
+      try { maybeShowBanned(); } catch (e) {}
       fetchGlobalBoard();
       if (typeof checkInviteRewards === "function") checkInviteRewards();
       if (typeof refreshRatingAvg === "function") refreshRatingAvg();
@@ -6414,6 +6506,7 @@ create policy "profiles update own" on public.profiles for update using (auth.ui
     lastResult = null; lastWasAdminRun = false;
   }
   function startHostGame() {
+    if (!guardNotBanned()) return;
     if (!netConn || !netConn.open) return;
     var hostBoost = (typeof isBrandNewProfile === "function") ? isBrandNewProfile() : false;
     countOnlineGameStart();
@@ -6431,6 +6524,7 @@ create policy "profiles update own" on public.profiles for update using (auth.ui
     showBanner("🌐 " + t.playingWith + ": " + (friendName || "") + " · " + t.youAreHost + (onlineMode === "pvp" ? " · ⚔ PvP" : ""));
   }
   function startGuestGame(hostName, guestName, omode, mapId) {
+    if (!guardNotBanned()) return;
     countOnlineGameStart();
     mode = "online";
     game.setNetCallbacks({
@@ -7026,6 +7120,7 @@ create policy "profiles update own" on public.profiles for update using (auth.ui
     return !!currentUser && (records.wins | 0) === 0 && (records.bestWave | 0) <= 1 && (records.gamesPlayed | 0) <= 2;
   }
   function startGame(nextMode) {
+    if (!guardNotBanned()) return;
     mode = nextMode;
     lastResult = null;
     lastWasAdminRun = false;
@@ -7043,6 +7138,7 @@ create policy "profiles update own" on public.profiles for update using (auth.ui
     if (boost) { try { pushFeed(lang === "en" ? "👋 First run: easy bots + AR unlocked — good luck!" : "👋 Primera partida: bots fáciles + AR desbloqueado — ¡suerte!", false); } catch (e) {} }
   }
   function startLocalPvP() {
+    if (!guardNotBanned()) return;
     mode = "pvp";
     lastResult = null; lastWasAdminRun = false;
     if (typeof markRunStartAdmin === "function") markRunStartAdmin();
@@ -7866,6 +7962,14 @@ create policy "profiles update own" on public.profiles for update using (auth.ui
     set("adminStatsRefreshBtn", t.adminStatsRefresh);
     set("adminTourSectionLabel", t.adminTourSection);
     set("adminTourRefreshBtn", t.adminTourRefresh);
+    set("adminBanSectionLabel", t.adminBanSection);
+    set("banByNameBtn", t.banByName);
+    set("adminBanRefreshBtn", t.banRefresh);
+    var bni = $("banNameInput"); if (bni) bni.placeholder = t.banNamePlaceholder;
+    set("bannedTitle", t.bannedTitle);
+    set("bannedMsg", t.bannedMsg);
+    set("bannedAdminLabel", t.admin);
+    set("bannedOtherLabel", t.bannedOther);
   }
   function renderAdminPanel() {
     var s; try { s = game.getAdminState(); } catch (e) { return; }
@@ -8097,11 +8201,16 @@ create policy "profiles update own" on public.profiles for update using (auth.ui
     $("adminCodeError").hidden = true;
     $("adminCodeView").hidden = adminUnlocked;
     $("adminPanelView").hidden = !adminUnlocked;
-    if (adminUnlocked) { renderAdminPanel(); loadAdminStats(); }
+    if (adminUnlocked) { renderAdminPanel(); loadAdminStats(); try { loadBanPanel(); } catch (e) {} }
     $("adminScreen").hidden = false;
     if (!adminUnlocked) window.setTimeout(function () { try { $("adminCodeInput").focus(); } catch (e) {} }, 60);
   }
-  function closeAdmin() { var a = $("adminScreen"); if (a) a.hidden = true; }
+  function closeAdmin() {
+    var a = $("adminScreen"); if (a) a.hidden = true;
+    // Closing Admin without the bypass (e.g. after locking) re-applies
+    // the ban block if this device's player is banned.
+    try { maybeShowBanned(); } catch (e) {}
+  }
   function tryUnlockAdmin() {
     var v = ($("adminCodeInput").value || "").trim();
     var fail = function () {
@@ -8119,6 +8228,9 @@ create policy "profiles update own" on public.profiles for update using (auth.ui
         $("adminPanelView").hidden = false;
         renderAdminPanel();
         loadAdminStats();
+        try { loadBanPanel(); } catch (e) {}
+        // Unlocking Admin is the owner's ban bypass: lift the block.
+        try { hideBannedScreen(); } catch (e) {}
       } else {
         fail();
       }
@@ -8166,6 +8278,195 @@ create policy "profiles update own" on public.profiles for update using (auth.ui
     closeAdmin();
   });
   renderAdminTexts();
+
+  /* ----- Admin BAN system (owner only) -----
+     Banned usernames live in the shared Supabase table gx_bans
+     (STEP 7 in the setup notes at the top of this file: read/insert/
+     delete for everyone, the same pattern as the gx_stats counter),
+     so a ban applies on every device. This device also keeps a local
+     copy (localStorage) so bans set here apply instantly on this
+     device even before the STEP 7 SQL has been run; the effective
+     list is the union of both. Enforcement: guardNotBanned() runs at
+     EVERY game start (solo, duo, local PvP, online host and guest),
+     and maybeShowBanned() re-checks whenever the list loads or the
+     current player changes — a banned name gets the 🚫 blocked
+     screen and cannot play (a run already in progress is quit to the
+     menu first). The owner bypasses the block while the Admin Panel
+     is unlocked (adminUnlocked); the banned screen has its own
+     👑 Admin button for exactly that. Name matching is
+     case-insensitive. A missing/blocked gx_bans table never blocks
+     play (fail-open): bans then stay local to the admin's device and
+     the panel shows the STEP 7 SQL fix. */
+  var BAN_LOCAL_KEY = "gx-shooter-public-bans";
+  var bannedSet = {};    // lowercase username -> true
+  var bannedNames = {};  // lowercase username -> display name
+  (function seedLocalBans() {
+    try {
+      var raw = JSON.parse(lsGet(BAN_LOCAL_KEY) || "[]");
+      if (Array.isArray(raw)) raw.forEach(function (n) {
+        var name = String(n || "").trim().slice(0, 16);
+        if (name) { bannedSet[name.toLowerCase()] = true; bannedNames[name.toLowerCase()] = name; }
+      });
+    } catch (e) {}
+  })();
+  function saveLocalBans() {
+    try { lsSet(BAN_LOCAL_KEY, JSON.stringify(Object.keys(bannedNames).map(function (k) { return bannedNames[k]; }))); } catch (e) {}
+  }
+  function isNameBanned(name) {
+    return !!(name && bannedSet[String(name).trim().toLowerCase()]);
+  }
+  function currentUserBanned() {
+    if (adminUnlocked) return false; // owner bypass while Admin is unlocked
+    return isNameBanned(currentUser);
+  }
+  function showBannedScreen() {
+    // A ban that lands mid-run ends the run: back to the menu first,
+    // then the block screen on top.
+    try { if (screen === "playing" || screen === "paused") quitToMenu(); } catch (e) {}
+    var bs = $("bannedScreen"); if (!bs) return;
+    var nl = $("bannedNameLine");
+    if (nl) nl.textContent = currentUser ? ("👤 " + currentUser) : "";
+    bs.hidden = false;
+  }
+  function hideBannedScreen() { var bs = $("bannedScreen"); if (bs) bs.hidden = true; }
+  function maybeShowBanned() {
+    if (currentUserBanned()) showBannedScreen();
+    else hideBannedScreen();
+  }
+  function guardNotBanned() {
+    // Refresh the list in the background so a ban placed since page
+    // load is picked up by the next start (and mid-run if it lands
+    // while playing, via maybeShowBanned).
+    try { loadBannedList(0); } catch (e) {}
+    if (currentUserBanned()) { showBannedScreen(); return false; }
+    return true;
+  }
+  function loadBannedList(attempt) {
+    attempt = attempt || 0;
+    var client = ensureSbClient();
+    if (!client) {
+      // Client not ready yet (deferred Supabase script / idle cloud
+      // init): retry for a few seconds instead of never checking.
+      if (attempt < 12) window.setTimeout(function () { loadBannedList(attempt + 1); }, 500);
+      else maybeShowBanned();
+      return;
+    }
+    try {
+      client.from("gx_bans").select("username").then(function (res) {
+        if (res && !res.error && Array.isArray(res.data)) {
+          // Cloud is the shared truth; re-add this device's local
+          // names afterwards (bans set before the table existed stay
+          // banned here).
+          var localNames = {};
+          Object.keys(bannedNames).forEach(function (k) { localNames[k] = bannedNames[k]; });
+          bannedSet = {}; bannedNames = {};
+          res.data.forEach(function (row) {
+            var name = String((row && row.username) || "").trim().slice(0, 16);
+            if (name) { bannedSet[name.toLowerCase()] = true; bannedNames[name.toLowerCase()] = name; }
+          });
+          Object.keys(localNames).forEach(function (k) { bannedSet[k] = true; bannedNames[k] = localNames[k]; });
+          try { renderBanList(); } catch (e) {}
+        }
+        maybeShowBanned();
+      }, function () { maybeShowBanned(); });
+    } catch (e) { maybeShowBanned(); }
+  }
+  var BAN_SQL_TEXT = "create table if not exists public.gx_bans (username text primary key, created_at timestamptz not null default now());\nalter table public.gx_bans enable row level security;\ncreate policy \"gx_bans read all\" on public.gx_bans for select using (true);\ncreate policy \"gx_bans insert all\" on public.gx_bans for insert with check (true);\ncreate policy \"gx_bans delete all\" on public.gx_bans for delete using (true);\ngrant select, insert, delete on public.gx_bans to anon, authenticated;";
+  function showBanError(err) {
+    var box = $("banError"); if (!box || !err) return;
+    var msg = String(err.message || "");
+    var code = String(err.code || "");
+    var missing = code === "42P01" || code === "PGRST205" || (/gx_bans/.test(msg) && /does not exist|not found|schema cache/i.test(msg));
+    var denied = code === "42501" || /permission denied/i.test(msg);
+    if (!missing && !denied) return; // transient error: the on-device ban still applies
+    box.hidden = false;
+    box.textContent = (lang === "en"
+      ? "⚠ This ban is saved only on THIS device: the gx_bans table is missing or blocked in Supabase. Run the STEP 7 SQL once (Supabase → SQL Editor) and bans will apply on every device:\n\n"
+      : "⚠ Este baneo solo se guarda en ESTE dispositivo: falta la tabla gx_bans en Supabase o está bloqueada. Ejecuta UNA vez el SQL del PASO 7 (Supabase → SQL Editor) y los baneos valdrán en todos los dispositivos:\n\n") + BAN_SQL_TEXT;
+  }
+  function setBanned(name, on) {
+    name = String(name || "").trim().slice(0, 16);
+    if (!name) return;
+    var key = name.toLowerCase();
+    var stored = bannedNames[key] || name; // exact stored casing, for the cloud delete
+    if (on) { bannedSet[key] = true; bannedNames[key] = name; }
+    else { delete bannedSet[key]; delete bannedNames[key]; }
+    saveLocalBans();
+    renderBanList();
+    maybeShowBanned();
+    var client = ensureSbClient();
+    if (!client) return;
+    var done = function (res) { if (res && res.error) showBanError(res.error); };
+    try {
+      if (on) client.from("gx_bans").upsert({ username: name }, { onConflict: "username" }).then(done, function () {});
+      else client.from("gx_bans").delete().eq("username", stored).then(done, function () {});
+    } catch (e) {}
+  }
+  function renderBanList(extraNames) {
+    var list = $("adminBanList"); if (!list) return;
+    var names = {};
+    Object.keys(profiles).forEach(function (k) { names[k] = true; });
+    if (extraNames) extraNames.forEach(function (n) { if (n) names[String(n).trim().slice(0, 16)] = true; });
+    Object.keys(bannedNames).forEach(function (k) { names[bannedNames[k]] = true; });
+    var arr = Object.keys(names).filter(function (n) { return !!n; }).sort(function (a, b) {
+      var ba = isNameBanned(a) ? 0 : 1, bb = isNameBanned(b) ? 0 : 1;
+      if (ba !== bb) return ba - bb;
+      return a.toLowerCase().localeCompare(b.toLowerCase());
+    });
+    list.textContent = "";
+    if (!arr.length) {
+      var p = document.createElement("p");
+      p.className = "admin-stats-note"; p.textContent = t.banEmpty;
+      list.appendChild(p);
+      return;
+    }
+    arr.forEach(function (name) {
+      var banned = isNameBanned(name);
+      var row = document.createElement("div");
+      row.className = "ban-row" + (banned ? " is-banned" : "");
+      var nm = document.createElement("span"); nm.className = "b-name"; nm.textContent = name;
+      row.appendChild(nm);
+      if (banned) {
+        var tag = document.createElement("span"); tag.className = "b-tag"; tag.textContent = "🚫 " + t.bannedTag;
+        row.appendChild(tag);
+      }
+      var btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "ban-act" + (banned ? " unban" : "");
+      btn.textContent = banned ? t.unbanBtn : t.banBtn;
+      btn.addEventListener("click", function () { setBanned(name, !banned); });
+      row.appendChild(btn);
+      list.appendChild(row);
+    });
+  }
+  function loadBanPanel() {
+    var errBox = $("banError"); if (errBox) errBox.hidden = true;
+    try { loadBannedList(0); } catch (e) {}
+    renderBanList();
+    var client = ensureSbClient();
+    if (!client) return;
+    try {
+      client.from("profiles").select("username").then(function (res) {
+        var extra = [];
+        if (res && !res.error && Array.isArray(res.data)) res.data.forEach(function (r) { if (r && r.username) extra.push(r.username); });
+        renderBanList(extra);
+      }, function () {});
+    } catch (e) {}
+  }
+  if ($("adminBanRefreshBtn")) $("adminBanRefreshBtn").addEventListener("click", loadBanPanel);
+  if ($("banByNameBtn")) $("banByNameBtn").addEventListener("click", function () {
+    var v = ($("banNameInput").value || "").trim().slice(0, 16);
+    if (!v) return;
+    $("banNameInput").value = "";
+    setBanned(v, true);
+  });
+  if ($("banNameInput")) $("banNameInput").addEventListener("keydown", function (e) { if (e.key === "Enter") { var b = $("banByNameBtn"); if (b) b.click(); } });
+  if ($("bannedAdminBtn")) $("bannedAdminBtn").addEventListener("click", function () { hideBannedScreen(); openAdmin(); });
+  if ($("bannedOtherBtn")) $("bannedOtherBtn").addEventListener("click", function () {
+    hideBannedScreen();
+    if (typeof showProfileScreen === "function") showProfileScreen(false);
+    else setScreen("profile");
+  });
 
   /* ================= RETENTION: weekend event · invites · rating · news =================
      Weekend event: Saturday+Sunday every coin/XP gain is doubled (the x2
@@ -8645,6 +8946,10 @@ create policy "profiles update own" on public.profiles for update using (auth.ui
   // few times instead of giving up. Opening the Account screen early
   // calls initCloud() directly (see openAccount).
   renderAccountStrip();
+  // Ban list (STEP 7): start fetching now so a banned name is blocked
+  // from the very first game start; loadBannedList retries until the
+  // Supabase client exists and never blocks play if it can't load.
+  try { loadBannedList(0); } catch (e) {}
   (function scheduleCloudInit(attempt) {
     var ready = !window.GX_CONFIG || !window.GX_CONFIG.SUPABASE_URL || !!window.supabase;
     if (!ready && attempt < 12) { setTimeout(function () { scheduleCloudInit(attempt + 1); }, 350); return; }
