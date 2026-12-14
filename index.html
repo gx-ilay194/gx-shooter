@@ -5988,6 +5988,7 @@ create policy "profiles update own" on public.profiles for update using (auth.ui
       cloudOff: "Nube no configurada: faltan las claves de Supabase en GX_CONFIG (mira SETUP en el menú). Todo se guarda solo en este dispositivo.",
       checkEmail: "Cuenta creada. Revisa tu email para confirmarla y luego entra. (Si desactivaste Confirm email en Supabase, entra directamente.)",
       welcomeBack: "¡Hola de nuevo! Tu progreso se ha cargado de la nube.",
+      cloudLoadErr: "No se pudo cargar tu progreso de la nube. No se ha borrado nada y NO se subirá nada hasta cargarlo: recarga la página para intentarlo de nuevo.",
       accountCreated: "¡Cuenta creada y progreso guardado en la nube!",
       globalBoard: "Clasificación global",
       accountBtn: "Cuenta", onlineBtn: "Online con amigos",
@@ -6006,6 +6007,7 @@ create policy "profiles update own" on public.profiles for update using (auth.ui
       cloudOff: "Cloud not configured: the Supabase keys are missing in GX_CONFIG (see SETUP in the menu). Everything is saved on this device only.",
       checkEmail: "Account created. Check your email to confirm it, then log in. (If you turned Confirm email OFF in Supabase, just log in.)",
       welcomeBack: "Welcome back! Your progress was loaded from the cloud.",
+      cloudLoadErr: "Your cloud progress could not be loaded. Nothing was deleted and nothing will be uploaded until it loads: reload the page to try again.",
       accountCreated: "Account created and progress saved to the cloud!",
       globalBoard: "Global leaderboard",
       accountBtn: "Account", onlineBtn: "Online with friends",
@@ -6024,6 +6026,17 @@ create policy "profiles update own" on public.profiles for update using (auth.ui
   var cloudUser = null;       // Supabase auth user (null = local profiles)
   var cloudBoard = null;      // global leaderboard rows
   var cloudSaveTimer = 0;
+  /* Cloud-load guard: cloudReady stays FALSE from the moment a sign-in /
+     session restore starts until that user's cloud profile row has been
+     fetched and merged into the local record (or the account is confirmed
+     to have no row yet). While it is false, NOTHING may be pushed to the
+     cloud — on a new device/domain the local record is a fresh profile
+     (Nivel 1, 100 monedas), and one early upsert (debounced save, or the
+     page-hide flush) would overwrite the real cloud progress with it.
+     That race is exactly how a signed-in player saw Nivel 1 / 100
+     monedas on a new address even though the cloud held thousands. */
+  var cloudReady = false;
+  var cloudLoadFor = "";      // user id whose profile load is running/done
   function cloudConfigured() {
     return !!(GX_CFG.SUPABASE_URL && GX_CFG.SUPABASE_ANON_KEY && window.supabase);
   }
@@ -6103,12 +6116,14 @@ create policy "profiles update own" on public.profiles for update using (auth.ui
   }
   function scheduleCloudSave() {
     if (!sb || !cloudUser) return;
+    if (!cloudReady) return; // never push before the cloud profile was loaded + merged
     if (typeof isAdminRunActive === "function" && isAdminRunActive()) return;
     window.clearTimeout(cloudSaveTimer);
     cloudSaveTimer = window.setTimeout(cloudSaveNow, 900);
   }
   function cloudSaveNow() {
     if (!sb || !cloudUser || !currentUser) return;
+    if (!cloudReady) return; // guard: a fresh local profile must never overwrite the cloud row before the load lands
     try {
       sb.from("profiles").upsert(recordToRow()).then(function () { fetchGlobalBoard(); }, function () {});
     } catch (e) {}
@@ -6124,21 +6139,48 @@ create policy "profiles update own" on public.profiles for update using (auth.ui
     } catch (e) {}
   }
   function onCloudLogin(user, isNew) {
+    // A load for this same user is already running (or finished): the
+    // getSession restore and onAuthStateChange can both land here.
+    if (cloudLoadFor === user.id) { cloudUser = user; return; }
+    cloudLoadFor = user.id;
     cloudUser = user;
+    // Block every cloud push until the profile row is fetched + merged.
+    cloudReady = false;
+    loadCloudProfile(user, isNew, 0);
+  }
+  /* Fetch the signed-in user's cloud profile row and MERGE it with this
+     device's record (max of every counter, union of skins/claims — see
+     mergeRecords), so signing in on a new phone or a new address restores
+     the real progress instead of showing a fresh Nivel 1 profile.
+     A fetch ERROR is never treated as "no profile": the old code turned
+     any error/null into a first-login push of the fresh local record,
+     wiping the cloud row. On error we retry a few times and, if it still
+     fails, pushes stay blocked (cloudReady false) so nothing can
+     overwrite the cloud; local play and on-device saves keep working. */
+  function loadCloudProfile(user, isNew, attempt) {
+    if (!cloudUser || cloudUser.id !== user.id) return; // signed out meanwhile
     var wantedName = (user.user_metadata && user.user_metadata.username) || "";
     sb.from("profiles").select("*").eq("id", user.id).maybeSingle().then(function (res) {
-      var row = res && !res.error ? res.data : null;
-      if (row && row.username) {
+      if (!cloudUser || cloudUser.id !== user.id) return; // signed out meanwhile
+      if (!res || res.error) { retryCloudLoad(user, isNew, attempt); return; }
+      var row = res.data; // null (with NO error) = account has no cloud row yet
+      if (row) {
         // Merge cloud + this device's progress (never lose earned stuff);
         // keep local preferences.
         var keepLang = records.lang, keepMus = records.musicOff, keepMut = records.muted;
         records = mergeRecords(records, rowToRecord(row));
         records.lang = keepLang; records.musicOff = keepMus; records.muted = keepMut;
-        if (!profiles[row.username]) profiles[row.username] = records; else profiles[row.username] = records;
-        currentUser = row.username;
-        lsSet(CURRENT_KEY, currentUser); lsSet("gx-shooter-name", currentUser);
+        var cloudName = ((row.username || wantedName || currentUser || "") + "").trim().slice(0, 16);
+        if (cloudName) {
+          profiles[cloudName] = records;
+          currentUser = cloudName;
+          lsSet(CURRENT_KEY, currentUser); lsSet("gx-shooter-name", currentUser);
+        } else if (currentUser) {
+          profiles[currentUser] = records;
+        }
       } else {
-        // First login for this account: push the current local progress up.
+        // Confirmed first login for this account (no row, no error):
+        // push the current local progress up.
         if (!currentUser) {
           var nm = (wantedName || (user.email || "GX").split("@")[0] || "GX Player").trim().slice(0, 16) || "GX Player";
           setCurrentUser(nm);
@@ -6148,6 +6190,9 @@ create policy "profiles update own" on public.profiles for update using (auth.ui
       }
       gx2 = records;
       saveProfiles();
+      // The cloud row is loaded and merged NOW — pushes are safe, and the
+      // merged record goes up so both sides hold the best of each.
+      cloudReady = true;
       cloudSaveNow();
       fetchGlobalBoard();
       if (typeof checkInviteRewards === "function") checkInviteRewards();
@@ -6162,7 +6207,22 @@ create policy "profiles update own" on public.profiles for update using (auth.ui
       try { applySkin(); } catch (e) {}
       setAccountStatus(isNew ? at("accountCreated") : at("welcomeBack"), false);
       if (screen === "profile" || screen === "account") setScreen("menu");
-    }, function () { setAccountStatus(at("cloudOff"), true); });
+    }, function () { retryCloudLoad(user, isNew, attempt); });
+  }
+  function retryCloudLoad(user, isNew, attempt) {
+    if (!cloudUser || cloudUser.id !== user.id || cloudReady) return;
+    if (attempt >= 3) {
+      // Give up for now: keep pushes BLOCKED so the fresh local profile
+      // can never overwrite the cloud row, and let a later sign-in /
+      // session event (or a page reload) try the load again.
+      cloudLoadFor = "";
+      setAccountStatus(at("cloudLoadErr"), true);
+      renderAccountStrip(); renderAccountTexts();
+      return;
+    }
+    window.setTimeout(function () {
+      if (cloudUser && cloudUser.id === user.id && !cloudReady) loadCloudProfile(user, isNew, attempt + 1);
+    }, attempt === 0 ? 1200 : 3000);
   }
   /* One shared Supabase client, created with a PERSISTENT session:
      persistSession keeps the login in this browser (localStorage), so a
@@ -6201,7 +6261,8 @@ create policy "profiles update own" on public.profiles for update using (auth.ui
         // log them straight in with their cloud profile.
         onCloudLogin(sess.user, false);
       } else if (!sess && cloudUser) {
-        cloudUser = null; cloudBoard = null; renderAccountStrip(); renderAccountTexts(); renderLeaderboard();
+        cloudUser = null; cloudBoard = null; cloudReady = false; cloudLoadFor = "";
+        renderAccountStrip(); renderAccountTexts(); renderLeaderboard();
       }
     });
   }
@@ -6262,7 +6323,7 @@ create policy "profiles update own" on public.profiles for update using (auth.ui
     // login / name screen. Saved records themselves are NOT deleted —
     // signing back in (or picking the name again) restores them.
     if (sb && cloudUser) { try { sb.auth.signOut(); } catch (e) {} }
-    cloudUser = null; cloudBoard = null;
+    cloudUser = null; cloudBoard = null; cloudReady = false; cloudLoadFor = "";
     currentUser = "";
     records = emptyRecord();
     gx2 = records;
